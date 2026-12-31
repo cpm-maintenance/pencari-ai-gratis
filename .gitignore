@@ -1,0 +1,26 @@
+# Build output
+/target
+*.pdb
+*.exe
+*.dll
+*.lib
+
+# Ikon hasil decode dari assets/icon.ico.b64 (jangan commit binary;
+# sumber ikon di repo adalah file base64 teks itu)
+/icon.ico
+
+# Runtime config (never commit user data / tokens)
+config.json
+inject-token.txt
+cache.json
+state.json
+backups/
+
+# Secrets / local env
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.pem
+*.key
