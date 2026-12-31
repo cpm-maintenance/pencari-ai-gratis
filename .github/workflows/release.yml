@@ -1,0 +1,222 @@
+name: Release
+
+# Build rilis di GitHub-hosted runner (windows-latest) — syarat trusted
+# build system SignPath OSS: semua job menuju signing request harus
+# GitHub-hosted, bukan self-hosted.
+#
+# Cara rilis unsigned: jalankan workflow ini manual (workflow_dispatch)
+# dengan release_tag v1.0.0 dan create_release=true, atau push tag v*.
+# Job signing terpisah, hanya jalan manual dengan sign=true setelah
+# proyek SignPath aktif; selama vars SIGNPATH_* kosong job itu berhenti
+# dengan pesan jelas "SignPath belum aktif", bukan gagal misterius.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag rilis (mis. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+      create_release:
+        description: "Buat/update GitHub Release berisi EXE+ZIP+SHA256 (unsigned)"
+        type: boolean
+        required: true
+        default: true
+      sign:
+        description: "Submit signing ke SignPath (hanya setelah SignPath aktif)"
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (unsigned)
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      version: ${{ steps.meta.outputs.version }}
+      release-tag: ${{ steps.meta.outputs.release-tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tentukan versi/tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $tag = "${{ inputs.release_tag }}"
+          }
+          $version = $tag.TrimStart("v")
+          "release-tag=$tag" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Tag $tag, versi $version"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # Ikon disimpan sebagai base64 teks (assets/icon.ico.b64) agar repo
+      # bebas binary; decode ke icon.ico di root, sesuai path di app.rc.
+      - name: Decode icon.ico dari base64
+        shell: pwsh
+        run: |
+          $b64 = (Get-Content assets/icon.ico.b64 -Raw) -replace "\s", ""
+          [IO.File]::WriteAllBytes("icon.ico", [Convert]::FromBase64String($b64))
+          Get-Item icon.ico | Select-Object Name, Length
+
+      - name: Remap path prefix (jangan bocorkan path mesin build ke EXE)
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $cargo = Join-Path $env:USERPROFILE ".cargo"
+          "RUSTFLAGS=--remap-path-prefix=$ws=. --remap-path-prefix=$cargo=.cargo" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Kemas ZIP + SHA256SUMS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/release/PencariAIGratis.exe" dist/
+          Copy-Item README.md dist/
+          Copy-Item LICENSE dist/
+          Copy-Item THIRD_PARTY_NOTICES.md dist/
+          Copy-Item icon.ico dist/
+          $version = "${{ steps.meta.outputs.version }}"
+          $zip = "Pencari-AI-Gratis-v$version-windows-x64.zip"
+          Compress-Archive -Path dist/* -DestinationPath $zip
+          $lines = @()
+          foreach ($f in @($zip, "dist/PencariAIGratis.exe")) {
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            $lines += "$hash  $(Split-Path $f -Leaf)"
+          }
+          $lines | Out-File -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      # upload-artifact v4 (stabil, dikenal luas). Docs SignPath
+      # mencontohkan v7; syarat resminya v4+. Artifact ini yang disubmit
+      # ke SignPath, root artifact = isi dist/ (EXE di root ZIP artifact).
+      - name: Upload artifact untuk signing / unduhan
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pencari-AI-Gratis-unsigned
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Upload ZIP + EXE + SHA256SUMS sebagai artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pencari-AI-Gratis-release-unsigned
+          path: |
+            Pencari-AI-Gratis-v*-windows-x64.zip
+            dist/PencariAIGratis.exe
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      # Release dibuat dari workflow (gh CLI bawaan runner) karena tidak
+      # ada jalur upload asset lain. Jalan pada push tag, atau manual
+      # workflow_dispatch dengan create_release=true.
+      - name: Buat/update GitHub Release (unsigned)
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.release-tag }}"
+          $zip = Get-ChildItem "Pencari-AI-Gratis-v*-windows-x64.zip" |
+            Select-Object -First 1 -ExpandProperty Name
+          $assets = @($zip, "dist/PencariAIGratis.exe", "SHA256SUMS.txt")
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag @assets --target $env:GITHUB_SHA `
+              --title "Pencari AI Gratis $tag" `
+              --notes-file .github/release-notes-v1.0.0.md
+          } else {
+            gh release upload $tag @assets --clobber
+          }
+
+  signing:
+    name: SignPath signing (manual)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.sign
+    runs-on: windows-latest
+    steps:
+      - name: Cek aktivasi SignPath
+        id: guard
+        shell: pwsh
+        env:
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          ARTIFACT_CFG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+        run: |
+          if (-not $env:ORG -or -not $env:PROJECT -or -not $env:POLICY) {
+            Write-Host "::warning::SignPath belum aktif: vars SIGNPATH_ORGANIZATION_ID / SIGNPATH_PROJECT_SLUG / SIGNPATH_SIGNING_POLICY_SLUG belum diisi. Isi setelah proyek SignPath disetujui (lihat checklist). Signing dilewati, build unsigned tetap tersedia."
+            "## SignPath belum aktif`n`nVars SIGNPATH_* belum diisi, signing dilewati dengan sengaja." |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      # Manual approval tiap release wajib di SignPath OSS, jadi timeout
+      # dinaikkan jauh di atas default 600 detik.
+      - name: Submit signing request ke SignPath
+        if: steps.guard.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+
+      - name: Verifikasi Authenticode signature
+        if: steps.guard.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem signed -Recurse -Filter "PencariAIGratis.exe" |
+            Select-Object -First 1
+          if (-not $exe) { throw "PencariAIGratis.exe tidak ditemukan di artifact signed" }
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          $sig | Format-List Status, StatusMessage, SignerCertificate
+          if ($sig.Status -ne "Valid") {
+            throw "Signature tidak Valid: $($sig.Status) $($sig.StatusMessage)"
+          }
+
+      - name: Kemas ZIP signed + SHA256SUMS
+        if: steps.guard.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $version = "${{ needs.build.outputs.version }}"
+          $zip = "Pencari-AI-Gratis-v$version-windows-x64-signed.zip"
+          Compress-Archive -Path signed/* -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Out-File -Encoding ascii SHA256SUMS-signed.txt
+          Get-Content SHA256SUMS-signed.txt
+
+      - name: Upload artifact signed
+        if: steps.guard.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pencari-AI-Gratis-signed
+          path: |
+            Pencari-AI-Gratis-v*-windows-x64-signed.zip
+            SHA256SUMS-signed.txt
+          if-no-files-found: error
