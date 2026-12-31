@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Contoh artifact configuration SignPath untuk Pencari AI Gratis.
+  Konfigurasi aslinya dibuat/diimpor di UI SignPath saat proyek dibuat;
+  file ini contoh minimal agar struktur artifact jelas:
+  artifact GitHub (ZIP dari actions/upload-artifact) berisi PencariAIGratis.exe
+  di root, dan file itu yang di-Authenticode-sign.
+
+  Sesudah proyek SignPath aktif, tambahkan metadata restrictions di UI
+  (atau di XML ini) sesuai ketentuan SignPath Foundation:
+  product name metadata wajib sama dengan nama proyek SignPath
+  ("Pencari AI Gratis") dan product version konsisten di tiap build.
+  Sintaks persis metadata-restriction diverifikasi dari dokumentasi/UI
+  SignPath saat konfigurasi, jangan menebak dari contoh ini.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="PencariAIGratis.exe">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>
